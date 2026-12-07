@@ -48,6 +48,34 @@
   补 `v1_public_<userId>` 分区（issue #8）；
 - 新增 `test/compat.test.mjs` 9 条回归；`bun test test/` 286 pass / 1 skip / 0 fail。
 
+### 4. 凭据缓存：切号 / 客户端退出后，旧账号仍能签到
+
+桌面端**只保留当前账号**的凭据：切换账号时旧账号的
+`users/<scope>/app-auth/token.json` 会被删掉，它自己的 cookie 分区里的
+`operationToken` 也会被清空。于是 magpie 里存着的旧账号变成「永远读不到凭据」——
+表现为「只能签到现在客户端登录的那个账号」。
+
+- 新增 `lib/store.mjs`：在**凭据还读得到**的时候留一份
+  `~/.local/share/magpie/teleagent/teleagent-credentials.json`（`TELEAGENT_DATA`
+  自定义目录时跟着走，`TELEAGENT_CACHE` 可覆盖；Unix 0600、原子写）；
+- **不落明文**：JWT 存的是整份 `token.json` 信封（Windows = DPAPI + AES-GCM，
+  macOS = safeStorage），cookie 存的是 `encrypted_value` 原始密文 + `host_key`
+  + `expires_utc`；解密仍然走原有代码路径；
+- `readPortalAuth()` 在现读失败时回退缓存 cookie（`source: 'cache'`）；
+  `diagnoseCredential()` 在 `token.json` 不存在时回退缓存信封，并在 `detail`
+  里标注「使用缓存凭据」；
+- `safePortalAuth` 升级为候选链：现读 cookie → 缓存 cookie → 登录 JWT，
+  `usage` / `checkin` / `tools.points` 逐个尝试，任一成功即用（也就顺带修好了
+  「cookie 还在但被上游拒绝」时不会换 JWT 重试的问题）；
+- cookie 过期时间单独查（`COOKIE_EXPIRY_SQL`）：`expires_utc` 是超出 JS 安全整数
+  的 64 位值，按文本取；老库/夹具没有这一列时按会话 cookie 处理。
+
+实测：把某账号的 `token.json` 与 cookie 分区整个删掉（模拟切号）后，
+`usage` 仍返回余额与套餐、`checkin` 返回 `done`、`tools.points` 正常。
+
+> 注意：缓存从「装上这个版本」开始生效。**在此之前就已经被切走的账号**没有缓存，
+> 需要在桌面端重新登录它一次，才会被记录下来。
+
 ## 0.2.2 — 2026-12-04
 
 修「老会话一直 400、新会话正常」：

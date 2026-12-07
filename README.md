@@ -65,6 +65,25 @@
 新模型（`xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a`）尚未逐个实测图片能力，
 先按「不支持」处理。
 
+## 凭据缓存
+
+桌面端**只保留当前账号**的凭据：切换账号（或退出登录）时会删掉旧账号的
+`app-auth/token.json`，并清空它 cookie 分区里的 `operationToken`。
+为了让 magpie 里保存的旧账号还能签到/查积分，插件在凭据**还读得到**的时候留一份：
+
+```
+~/.local/share/magpie/teleagent/teleagent-credentials.json
+```
+
+- `TELEAGENT_DATA` 自定义数据目录时，缓存跟着数据目录走；`TELEAGENT_CACHE` 可直接指定目录
+- **不落明文**：JWT 存的是桌面端自己写的密文信封（Windows = DPAPI + AES-GCM，
+  macOS = safeStorage），cookie 存的是 `encrypted_value` 原始密文 + 域名 + 过期时间
+- 凭据来源按 **现读 cookie → 缓存 cookie → 登录 JWT** 依次尝试，任一成功即用
+- cookie 是 7 天有效的持久 cookie；JWT 有效期约 30 天，过期后仍需回桌面端登录
+
+**升级提醒**：缓存从装上本版本起生效。在此之前已经被切走的账号没有缓存，
+需要在桌面端**重新登录它一次**才会被记录下来。
+
 ## 前置条件
 
 1. macOS 或 Windows（0.2.0 起支持 Windows；Linux 尚未适配）

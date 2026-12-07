@@ -16,17 +16,37 @@ import {
   stripJsonComments,
   MODELS,
 } from '../lib/models.mjs'
-import { portalAuthFromToken, partitionScopes, userIdFromOwner } from '../lib/portal.mjs'
+import { portalAuthFromToken, partitionScopes, userIdFromOwner, readPortalAuth } from '../lib/portal.mjs'
+import {
+  cachePath,
+  chromiumExpiry,
+  getCachedCookies,
+  getCachedToken,
+  putCookies,
+  putToken,
+} from '../lib/store.mjs'
 
 const SCOPE = 'v1_public_4242'
 
 let home
+let savedEnv
 
 beforeEach(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), 'teleagent-compat-'))
+  savedEnv = {
+    TELEAGENT_CACHE: process.env.TELEAGENT_CACHE,
+    TELEAGENT_DATA: process.env.TELEAGENT_DATA,
+  }
+  // 缓存默认落在真实用户目录，测试必须隔离
+  process.env.TELEAGENT_CACHE = path.join(home, 'cache')
+  process.env.TELEAGENT_DATA = path.join(home, '.local', 'share', 'TeleAgent')
 })
 
 afterEach(() => {
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
   fs.rmSync(home, { recursive: true, force: true })
 })
 
@@ -161,5 +181,56 @@ describe('cookie 分区名', () => {
 
   it('正常 scope 不重复追加', () => {
     expect(partitionScopes(home, 'v1_public_777')).toEqual(['v1_public_777'])
+  })
+})
+
+describe('凭据缓存', () => {
+  const envelope = { version: 1, encryptedToken: 'djEwZml4dHVyZQ==', encrypted: true, scheme: 'safe_storage' }
+
+  it('JWT 信封往返，并且不落明文（存的是客户端原样密文）', () => {
+    putToken(SCOPE, envelope, { accountName: 'user_x', exp: 4102444800 })
+    const cached = getCachedToken(SCOPE)
+    expect(cached.envelope).toEqual(envelope)
+    expect(cached.accountName).toBe('user_x')
+    const raw = fs.readFileSync(cachePath(home), 'utf8')
+    expect(raw).not.toContain('fixture-jwt') // 没有明文 token
+    expect(raw).toContain('djEwZml4dHVyZQ==')
+  })
+
+  it('账号之间互不串（切号后各读各的）', () => {
+    putToken(SCOPE, envelope, { accountName: 'a' })
+    putToken('v1_public_9999', { ...envelope, encryptedToken: 'djEwb3RoZXI=' }, { accountName: 'b' })
+    expect(getCachedToken(SCOPE).accountName).toBe('a')
+    expect(getCachedToken('v1_public_9999').accountName).toBe('b')
+    expect(getCachedToken('v1_public_0')).toBeNull()
+  })
+
+  it('cookie 行往返；过期行被丢掉', () => {
+    const future = String((BigInt(Date.now() + 3600_000) + 11644473600000n) * 1000n)
+    const past = String((BigInt(Date.now() - 3600_000) + 11644473600000n) * 1000n)
+    putCookies(SCOPE, [{ name: 'operationToken', host_key: '.teleai.com.cn', value: 'tok', encrypted_hex: '', schema_version: 24, expires_text: future }])
+    expect(getCachedCookies(SCOPE).rows.length).toBe(1)
+
+    putCookies(SCOPE, [{ name: 'operationToken', host_key: '.teleai.com.cn', value: 'tok', encrypted_hex: '', schema_version: 24, expires_text: past }])
+    expect(getCachedCookies(SCOPE)).toBeNull()
+  })
+
+  it('没有 cookie 库时 readPortalAuth 用缓存（source=cache）', () => {
+    // 只剩 current-owner.json：token.json 与 Partitions 都被「切号」清掉了
+    write(`.local/share/TeleAgent/current-owner.json`, JSON.stringify({ ownerDir: SCOPE, userId: '4242' }))
+    putCookies(SCOPE, [{ name: 'operationToken', host_key: '.teleai.com.cn', value: 'cached-token', encrypted_hex: '', schema_version: 24 }])
+
+    const auth = readPortalAuth(home, SCOPE)
+    expect(auth.source).toBe('cache')
+    expect(auth.operationToken).toBe('cached-token')
+    expect(auth.userId).toBe('4242')
+  })
+
+  it('chromiumExpiry 处理超大整数与 0', () => {
+    expect(chromiumExpiry('0')).toBeNull()
+    expect(chromiumExpiry('')).toBeNull()
+    // 64 位值超出 JS 安全整数，必须按文本/BigInt 处理
+    const micros = 13451374315409269n
+    expect(chromiumExpiry(String(micros))).toBe(Number(micros / 1000n) - 11644473600000)
   })
 })

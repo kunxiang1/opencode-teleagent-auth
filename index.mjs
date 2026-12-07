@@ -425,21 +425,26 @@ export default async function TeleAgentPlugin(input = {}) {
 
         const auth = await getAuth()
         const scope = scopeOf(auth)
-        const portal = safePortalAuth(scope)
-        if (!portal) {
+        if (portalAuthCandidates(scope).length === 0) {
           return {
             plan: undefined,
             signIn: 'kept',
-            error: '积分暂不可用：拿不到该账号的积分凭据，请在 TeleAgent 桌面端登录后重试',
+            error: portalMissingMessage(scope),
             windows: [],
           }
         }
-        const [points, center] = await Promise.all([
-          fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
-          fetchUserCenter(portal).catch(() => ({ ok: false })),
-        ])
-        if (!points.ok) {
-          return { signIn: 'kept', error: points.error ?? '读取积分失败', windows: [] }
+        // cookie / 缓存 / 登录 JWT 逐个试，任一读得出余额就用
+        let center = { ok: false }
+        const points = await withPortalAuth(scope, async (portal) => {
+          const [pointsResult, centerResult] = await Promise.all([
+            fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
+            fetchUserCenter(portal).catch(() => ({ ok: false })),
+          ])
+          center = centerResult
+          return pointsResult
+        })
+        if (!points?.ok) {
+          return { signIn: 'kept', error: points?.error ?? '读取积分失败', windows: [] }
         }
         const windows = [{
           // balance：预付钱包式余额，没有 used/limit，不参与「用尽」判断
@@ -464,20 +469,26 @@ export default async function TeleAgentPlugin(input = {}) {
 
         const auth = await getAuth()
         const scope = scopeOf(auth)
-        const portal = safePortalAuth(scope)
-        if (!portal) return { outcome: 'failed', message: '拿不到积分凭据（cookie 与登录 JWT 都失败）：在 TeleAgent 桌面端登录一次' }
+        if (portalAuthCandidates(scope).length === 0) {
+          return { outcome: 'failed', message: portalMissingMessage(scope) }
+        }
         try {
           // 先读状态：今天已经签过就报 done（不是 failed），**不碰领取接口**
-          const before = await fetchDailyStatus(portal)
-          if (!before.ok) return { outcome: 'failed', message: before.error ?? '读取签到状态失败' }
-          if (before.claimedToday) return { outcome: 'done', message: '今天已经签过了' }
-          if (before.visible === false) return { outcome: 'inactive', message: '当前没有签到活动' }
+          const result = await withPortalAuth(scope, async (portal) => {
+            const before = await fetchDailyStatus(portal)
+            if (!before.ok) return { ok: false, outcome: 'failed', message: before.error ?? '读取签到状态失败' }
+            if (before.claimedToday) return { ok: true, outcome: 'done', message: '今天已经签过了' }
+            if (before.visible === false) return { ok: true, outcome: 'inactive', message: '当前没有签到活动' }
 
-          const r = await claimDaily(portal)
-          if (!r.ok) return { outcome: 'failed', message: r.error ?? '签到失败' }
-          // 领取接口 2xx 但复查仍是未签：如实报 failed，让 magpie 当天稍后再试
-          if (!r.claimed) return { outcome: 'failed', message: '领取接口返回成功，但复查仍显示未签到' }
-          return { outcome: 'claimed', credit: Number(r.points ?? 0), message: '签到成功' }
+            const r = await claimDaily(portal)
+            if (!r.ok) return { ok: false, outcome: 'failed', message: r.error ?? '签到失败' }
+            // 领取接口 2xx 但复查仍是未签：如实报 failed，让 magpie 当天稍后再试
+            if (!r.claimed) return { ok: false, outcome: 'failed', message: '领取接口返回成功，但复查仍显示未签到' }
+            return { ok: true, outcome: 'claimed', credit: Number(r.points ?? 0), message: '签到成功' }
+          })
+          if (!result) return { outcome: 'failed', message: '拿不到积分凭据：在 TeleAgent 桌面端登录一次' }
+          const { ok, ...rest } = result
+          return rest
         } catch (error) {
           return { outcome: 'failed', message: String(error?.message ?? error) }
         }
@@ -529,14 +540,22 @@ export default async function TeleAgentPlugin(input = {}) {
           if (error) return { ok: false, error }
 
           const scope = currentAccountScope()
-          const portal = safePortalAuth(scope)
-          if (!portal) return { ok: false, error: '拿不到积分凭据（cookie 与登录 JWT 都失败）：在 TeleAgent 桌面端登录一次' }
-          const [points, daily, center] = await Promise.all([
-            fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
-            fetchDailyStatus(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
-            fetchUserCenter(portal).catch(() => ({ ok: false })),
-          ])
-          if (!points.ok) return { ok: false, error: points.error ?? '读取积分失败' }
+          if (portalAuthCandidates(scope).length === 0) {
+            return { ok: false, error: portalMissingMessage(scope) }
+          }
+          let daily = { ok: false }
+          let center = { ok: false }
+          const points = await withPortalAuth(scope, async (portal) => {
+            const [pointsResult, dailyResult, centerResult] = await Promise.all([
+              fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
+              fetchDailyStatus(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
+              fetchUserCenter(portal).catch(() => ({ ok: false })),
+            ])
+            daily = dailyResult
+            center = centerResult
+            return pointsResult
+          })
+          if (!points?.ok) return { ok: false, error: points?.error ?? '读取积分失败' }
           return {
             ok: true,
             balance: points.balance ?? null,
@@ -592,25 +611,66 @@ function currentAccountScope() {
 }
 
 /**
- * 读 portal 凭据（永不抛）。
+ * portal 凭据候选（按优先级）：cookie → 缓存 cookie → 登录 JWT。
  *
- * 优先 cookie（历史路径，行为不变）；读不到时回退到**登录 JWT**：
- * 桌面端运行期间 `Network/Cookies` 被独占（issue #4 / #18 / #5），
- * cookie 拿不到并不代表没登录，而 portal 与聊天同域、同样接受 `X-Token`。
+ * 为什么是「链」而不是「择一」：桌面端运行期间 `Network/Cookies` 被独占
+ * （issue #4 / #18），而切号后旧账号的 cookie 与 `token.json` 都会被清掉——
+ * 两种来源都可能失效，且失效方式不同（读不到 / 读到但被上游拒绝），
+ * 所以调用方逐个尝试，任一成功即用。
+ *
+ * @param {string} scope
+ * @returns {Array<{userId: string, operationToken: string, operToken: string, source: string}>}
  */
-function safePortalAuth(scope) {
-  try {
-    const fromCookie = readPortalAuth(undefined, scope || undefined)
-    if (fromCookie) return fromCookie
-  } catch { /* 读 cookie 失败就回退 */ }
+function portalAuthCandidates(scope) {
+  const out = []
+  const push = (auth) => {
+    if (!auth?.operationToken) return
+    // 同一份凭据不重复试（缓存与现读可能解析出同一串）
+    if (out.some((item) => item.operationToken === auth.operationToken)) return
+    out.push(auth)
+  }
+
+  try { push(readPortalAuth(undefined, scope || undefined)) } catch { /* 忽略，继续下一个来源 */ }
+
   try {
     const diagnosis = diagnoseCredential(undefined, scope ? { scope } : {})
-    if (!diagnosis.ok) return null
-    const userId = userIdFromScope(diagnosis.scope) || userIdFromOwner()
-    return portalAuthFromToken(userId, diagnosis.token)
-  } catch {
-    return null
+    if (diagnosis.ok) {
+      const userId = userIdFromScope(diagnosis.scope) || userIdFromOwner()
+      push(portalAuthFromToken(userId, diagnosis.token))
+    }
+  } catch { /* 忽略 */ }
+
+  return out
+}
+
+/**
+ * 完全拿不到凭据时的报错（带上是哪种情况、该怎么办）。
+ *
+ * 「客户端切换账号会删掉旧账号的凭据」是最常见的原因，直接把这条说出来，
+ * 比笼统的「请登录一次」有用得多。
+ */
+function portalMissingMessage(scope) {
+  const diagnosis = diagnoseCredential(undefined, scope ? { scope } : {})
+  if (!diagnosis.ok) {
+    return `积分暂不可用：${diagnosis.detail}${diagnosis.remedy ? `；${diagnosis.remedy}` : ''}`
   }
+  return '积分暂不可用：拿不到该账号的积分凭据，请在 TeleAgent 桌面端登录后重试'
+}
+
+/**
+ * 依次用候选凭据调 portal，返回第一个成功的结果；全失败返回最后一个。
+ * @param {string} scope
+ * @param {(auth: object) => Promise<any>} call
+ */
+async function withPortalAuth(scope, call) {
+  const candidates = portalAuthCandidates(scope)
+  if (candidates.length === 0) return null
+  let last = null
+  for (const auth of candidates) {
+    last = await call(auth)
+    if (last?.ok) return last
+  }
+  return last
 }
 
 /**
