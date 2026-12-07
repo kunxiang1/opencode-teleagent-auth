@@ -34,6 +34,7 @@ import {
   diagnoseCredential,
   listCredentialScopes,
   readDeviceMeta,
+  parseClaims,
   REMEDIES,
   CredentialState,
 } from './lib/credential.mjs'
@@ -43,6 +44,7 @@ import { normalizeContentBody } from './lib/content.mjs'
 import { createGuard } from './lib/guard.mjs'
 import { checkAppVersion } from './lib/installation.mjs'
 import { refreshAccessToken } from './lib/refresh.mjs'
+import { startBrowserLogin } from './lib/browser-login.mjs'
 import { resolveApiKey } from './lib/apikey.mjs'
 import {
   readPortalAuth,
@@ -89,6 +91,37 @@ function activeModels() {
  */
 function keyForScope(scope) {
   return `${scope}`
+}
+
+/**
+ * 把「浏览器登录 / 手动粘贴」拿到的 JWT 变成 magpie 的账号形态。
+ *
+ * 这类账号不在桌面端的数据目录里（没有 `token.json`），凭据由 magpie 保存的
+ * `access` 提供；`refresh` 前缀标记来源，方便排查。
+ */
+function accountResultFromToken(token, source) {
+  const claims = parseClaims(token)
+  const userId = String(claims.userId ?? claims.accountId ?? '')
+  if (!/^\d+$/.test(userId)) throw new Error('token 里没有 userId，可能不是 TeleAgent 的登录 token')
+  const expiresAt = typeof claims.exp === 'number' ? claims.exp * 1000 : Date.now() + 6 * 86_400_000
+  if (expiresAt < Date.now()) throw new Error('这个 token 已经过期了，请重新登录')
+  const scope = `v1_public_${userId}`
+  return {
+    type: 'success',
+    access: token,
+    refresh: `${source}:${scope}`,
+    expires: expiresAt,
+    scope,
+    accountId: String(claims.accountId ?? userId),
+    metadata: {
+      email: claims.accountName,
+      accountName: claims.accountName ?? null,
+      scope,
+      expiresAt,
+      daysLeft: Math.floor((expiresAt - Date.now()) / 86_400_000),
+      source,
+    },
+  }
 }
 
 /** 从保存的账号里取出 scope（兼容旧的 `key` 与新的 `scope`） */
@@ -330,6 +363,45 @@ export default async function TeleAgentPlugin(input = {}) {
             },
           }
         },
+      }, {
+        // 给某个账号单独建一个会话：桌面端切走时会把旧账号 logout，
+        // 但一个独立的浏览器登录会话不受影响，之后就能靠 auth.refresh 续下去。
+        type: 'api',
+        keyless: true,
+        label: '浏览器登录（给该账号单独建会话）',
+        placeholder: '会在窗口里打开天翼登录页，登录完成后自动读取凭据',
+        async authorize() {
+          const { error } = checkAppVersion()
+          if (error) return { type: 'failed', error }
+          try {
+            const result = await startBrowserLogin({ onProgress: (note) => say(note) })
+            return accountResultFromToken(result.token, 'browser')
+          } catch (error) {
+            return {
+              type: 'failed',
+              error: `浏览器登录失败：${String(error?.message ?? error)}`.slice(0, 500),
+            }
+          }
+        },
+      }, {
+        // 浏览器被安全软件挡住时的兜底：手动从 F12 里复制 token
+        type: 'api',
+        label: '手动粘贴 token（F12 → Cookies → operationToken）',
+        prompts: [{
+          type: 'password',
+          key: 'token',
+          message: '粘贴 operationToken / x-token 的值',
+          placeholder: 'eyJ…',
+        }],
+        async authorize(inputs) {
+          const raw = String(inputs?.token ?? '').trim()
+          if (raw === '') return { type: 'failed', error: '没有粘贴 token' }
+          try {
+            return accountResultFromToken(raw, 'manual')
+          } catch (error) {
+            return { type: 'failed', error: String(error?.message ?? error).slice(0, 500) }
+          }
+        },
       }],
 
       /**
@@ -346,9 +418,17 @@ export default async function TeleAgentPlugin(input = {}) {
       async refresh(auth) {
         const scope = scopeOf(auth)
         const diagnosis = diagnoseCredential(undefined, scope ? { scope } : {})
-        const token = diagnosis.ok
-          ? diagnosis.token
-          : (typeof auth?.access === 'string' ? auth.access : '')
+        // 优先用 magpie 手里的 access：它可能是浏览器登录建的**独立会话**，
+        // 和桌面端磁盘上那份不是同一条会话（用错了会 40115）。
+        const accessUsable = (() => {
+          const value = typeof auth?.access === 'string' ? auth.access.trim() : ''
+          if (!value) return ''
+          try {
+            const claims = parseClaims(value)
+            return typeof claims.exp === 'number' && claims.exp * 1000 > Date.now() ? value : ''
+          } catch { return '' }
+        })()
+        const token = accessUsable || (diagnosis.ok ? diagnosis.token : '')
         if (!token) return undefined
 
         const meta = readDeviceMeta()
