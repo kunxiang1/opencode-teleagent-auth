@@ -42,6 +42,7 @@ import { normalizeUpstreamBody } from './lib/effort.mjs'
 import { normalizeContentBody } from './lib/content.mjs'
 import { createGuard } from './lib/guard.mjs'
 import { checkAppVersion } from './lib/installation.mjs'
+import { refreshAccessToken } from './lib/refresh.mjs'
 import { resolveApiKey } from './lib/apikey.mjs'
 import {
   readPortalAuth,
@@ -90,11 +91,12 @@ function keyForScope(scope) {
   return `${scope}`
 }
 
-/** 从保存的账号 key 里取出 scope */
+/** 从保存的账号里取出 scope（兼容旧的 `key` 与新的 `scope`） */
 function scopeOf(auth) {
-  const key = typeof auth?.key === 'string' ? auth.key : ''
-  if (key.length === 0) return ''
-  return key
+  for (const value of [auth?.scope, auth?.key]) {
+    if (typeof value === 'string' && value.length > 0) return value
+  }
+  return ''
 }
 
 export default async function TeleAgentPlugin(input = {}) {
@@ -109,6 +111,45 @@ export default async function TeleAgentPlugin(input = {}) {
 
   /** scope → guard，按账号隔离并发与熔断 */
   const guards = new Map()
+
+  /** 已经尝试过「升级成可续期形态」的账号（一次就够） */
+  const migrated = new Set()
+
+  /**
+   * 旧账号是 `{type:"api", key: scope}`，magpie 不会给它排续期。
+   * 第一次读到可用凭据时顺手改成 oauth 形态（带 access/refresh/expires），
+   * 之后就由 `auth.refresh` 接管。失败也不影响使用，只是不自动续期。
+   */
+  async function ensureRefreshable(auth, diagnosis) {
+    if (!auth || auth.type === 'oauth') return
+    const set = input?.client?.auth?.set
+    if (typeof set !== 'function') return
+    const scope = scopeOf(auth)
+    if (!scope || !diagnosis?.ok || migrated.has(scope)) return
+    migrated.add(scope)
+    try {
+      await set({
+        path: { id: PROVIDER },
+        body: {
+          type: 'oauth',
+          access: diagnosis.token,
+          refresh: `desktop:${scope}`,
+          expires: diagnosis.expiresAt ?? Date.now() + 6 * 24 * 3600 * 1000,
+          scope,
+          accountId: String(diagnosis.accountId ?? scope),
+          metadata: {
+            ...(auth.metadata ?? {}),
+            scope,
+            expiresAt: diagnosis.expiresAt ?? null,
+            daysLeft: diagnosis.daysLeft ?? null,
+          },
+        },
+      })
+      say(`账号 ${scope} 已升级为可续期形态`)
+    } catch (error) {
+      say(`账号 ${scope} 升级失败（不影响使用）：${error?.message ?? error}`)
+    }
+  }
 
   /**
    * 会话级「上游拒收图片」记忆。
@@ -167,26 +208,32 @@ export default async function TeleAgentPlugin(input = {}) {
    * 每次请求都读一遍（只 stat + 钥匙串解密，约 10ms），这样「在桌面端重新
    * 登录后不用重启 magpie」成立。
    */
-  function readAuth(scope) {
+  function readAuth(scope, accessToken) {
     const diagnosis = diagnoseCredential(undefined, scope ? { scope } : {})
-    if (!diagnosis.ok) {
-      const error = new Error(`TeleAgent 凭据不可用：${diagnosis.detail}${diagnosis.remedy ? `；${diagnosis.remedy}` : ''}`)
-      error.code = diagnosis.state
-      // 登录类失败告诉 magpie「这个账号需要重新登录」，它会打标并停止往这里发请求
-      if ([
-        CredentialState.EXPIRED,
-        CredentialState.TOKEN_FILE_MISSING,
-        CredentialState.NOT_SIGNED_IN,
-        CredentialState.KEYCHAIN_MISSING,
-        CredentialState.KEYCHAIN_DENIED,
-        CredentialState.DECRYPT_FAILED,
-        CredentialState.TOKEN_MALFORMED,
-      ].includes(diagnosis.state)) {
-        error.signIn = 'expired'
-      }
-      throw error
+    if (diagnosis.ok) return diagnosis
+
+    // 调用方带来了 magpie 续期后的 access：桌面端那边可能已经没凭据了，
+    // 但这个 token 仍然有效（续期只在有会话时成功，见 lib/refresh.mjs）。
+    const access = typeof accessToken === 'string' ? accessToken.trim() : ''
+    if (access !== '') {
+      return { ok: true, token: access, scope: scope || '', fromAccess: true, claims: {}, detail: '使用 magpie 续期的 token' }
     }
-    return diagnosis
+
+    const error = new Error(`TeleAgent 凭据不可用：${diagnosis.detail}${diagnosis.remedy ? `；${diagnosis.remedy}` : ''}`)
+    error.code = diagnosis.state
+    // 登录类失败告诉 magpie「这个账号需要重新登录」，它会打标并停止往这里发请求
+    if ([
+      CredentialState.EXPIRED,
+      CredentialState.TOKEN_FILE_MISSING,
+      CredentialState.NOT_SIGNED_IN,
+      CredentialState.KEYCHAIN_MISSING,
+      CredentialState.KEYCHAIN_DENIED,
+      CredentialState.DECRYPT_FAILED,
+      CredentialState.TOKEN_MALFORMED,
+    ].includes(diagnosis.state)) {
+      error.signIn = 'expired'
+    }
+    throw error
   }
 
   return {
@@ -220,6 +267,8 @@ export default async function TeleAgentPlugin(input = {}) {
       // 与桌面端一致：`userCenter.max_concurrent_tasks` 实测为 3（免费版）。
       // 上游按这个数排队，插件卡在 2 只是白白少用一个名额；每分钟 20 次与熔断保持不变。
       maxConcurrency: 3,
+      // token TTL 实测 7 天（expiresIn 604799），按社区做法提前 24 小时续
+      refreshLead: 24 * 60 * 60 * 1000,
 
       methods: [{
         type: 'api',
@@ -259,7 +308,13 @@ export default async function TeleAgentPlugin(input = {}) {
           }
           return {
             type: 'success',
-            key: keyForScope(diagnosis.scope),
+            // 存成 oauth 形态：magpie 才会在 expires 之前调用 auth.refresh。
+            // access 是当前这个账号的登录 JWT（与桌面端磁盘上那份同值）。
+            access: diagnosis.token,
+            refresh: `desktop:${diagnosis.scope}`,
+            expires: diagnosis.expiresAt ?? Date.now() + 6 * 24 * 3600 * 1000,
+            // 我们自己的账号标识（magpie 会把返回的额外字段一并保存）
+            scope: keyForScope(diagnosis.scope),
             // accountName 用于 magpie 的账号显示（它依次看 accountId / metadata.email / email）；
             // expiresAt / scope 是我们自己的字段，随账号一起保存
             accountId: String(diagnosis.accountId ?? diagnosis.scope),
@@ -276,6 +331,49 @@ export default async function TeleAgentPlugin(input = {}) {
           }
         },
       }],
+
+      /**
+       * token 续期（magpie 自己的钩子，OpenCode 忽略）。
+       *
+       * 服务端的 `token-refresh` 绑**活动会话**：账号还是当前账号时能续，
+       * 被切走之后返回 `40115 session not found`（终止态）。所以这里：
+       *   - 成功：返回新 access 与 expires，magpie 保存并继续用；
+       *   - 终止态：返回 undefined（旧 token 到期前仍然有效，别提前打 expired）；
+       *   - 其它错误：抛出，magpie 30 秒后再试。
+       *
+       * 续出来的 token 只交给 magpie 保存，不写进我们自己的缓存（缓存存密文）。
+       */
+      async refresh(auth) {
+        const scope = scopeOf(auth)
+        const diagnosis = diagnoseCredential(undefined, scope ? { scope } : {})
+        const token = diagnosis.ok
+          ? diagnosis.token
+          : (typeof auth?.access === 'string' ? auth.access : '')
+        if (!token) return undefined
+
+        const meta = readDeviceMeta()
+        const { version } = checkAppVersion()
+        try {
+          const next = await refreshAccessToken({
+            token,
+            deviceId: meta.deviceId,
+            installId: meta.installId,
+            appVersion: version,
+          })
+          return {
+            access: next.access,
+            refresh: auth?.refresh ?? `desktop:${scope}`,
+            expires: Date.now() + next.expiresIn * 1000,
+            ...(scope ? { scope } : {}),
+          }
+        } catch (error) {
+          if (error?.terminal) {
+            say(`续期终止：${error.message}`)
+            return undefined
+          }
+          throw error
+        }
+      },
 
       /** 每个账号的请求：现签 + 现读 token */
       async loader(getAuth) {
@@ -347,7 +445,7 @@ export default async function TeleAgentPlugin(input = {}) {
             }
 
             // 凭据每次现读：在桌面端重新登录后不用重启 magpie
-            const diagnosis = readAuth(scope)
+            const diagnosis = readAuth(scope, auth?.access)
             const device = readDeviceMeta()
             const appVersion = installation.version
             if (resolvedVersion !== appVersion) {
@@ -425,7 +523,9 @@ export default async function TeleAgentPlugin(input = {}) {
 
         const auth = await getAuth()
         const scope = scopeOf(auth)
-        if (portalAuthCandidates(scope).length === 0) {
+        // 老账号（type: api）第一次读用量时升级成可续期形态，之后 magpie 才会排续期
+        ensureRefreshable(auth, diagnoseCredential(undefined, scope ? { scope } : {})).catch(() => {})
+        if (portalAuthCandidates(scope, auth?.access).length === 0) {
           return {
             plan: undefined,
             signIn: 'kept',
@@ -435,7 +535,7 @@ export default async function TeleAgentPlugin(input = {}) {
         }
         // cookie / 缓存 / 登录 JWT 逐个试，任一读得出余额就用
         let center = { ok: false }
-        const points = await withPortalAuth(scope, async (portal) => {
+        const points = await withPortalAuth(scope, auth?.access, async (portal) => {
           const [pointsResult, centerResult] = await Promise.all([
             fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
             fetchUserCenter(portal).catch(() => ({ ok: false })),
@@ -469,12 +569,12 @@ export default async function TeleAgentPlugin(input = {}) {
 
         const auth = await getAuth()
         const scope = scopeOf(auth)
-        if (portalAuthCandidates(scope).length === 0) {
+        if (portalAuthCandidates(scope, auth?.access).length === 0) {
           return { outcome: 'failed', message: portalMissingMessage(scope) }
         }
         try {
           // 先读状态：今天已经签过就报 done（不是 failed），**不碰领取接口**
-          const result = await withPortalAuth(scope, async (portal) => {
+          const result = await withPortalAuth(scope, auth?.access, async (portal) => {
             const before = await fetchDailyStatus(portal)
             if (!before.ok) return { ok: false, outcome: 'failed', message: before.error ?? '读取签到状态失败' }
             if (before.claimedToday) return { ok: true, outcome: 'done', message: '今天已经签过了' }
@@ -540,12 +640,13 @@ export default async function TeleAgentPlugin(input = {}) {
           if (error) return { ok: false, error }
 
           const scope = currentAccountScope()
-          if (portalAuthCandidates(scope).length === 0) {
+          // 工具调用没有账号上下文，拿不到 magpie 续期后的 access
+          if (portalAuthCandidates(scope, undefined).length === 0) {
             return { ok: false, error: portalMissingMessage(scope) }
           }
           let daily = { ok: false }
           let center = { ok: false }
-          const points = await withPortalAuth(scope, async (portal) => {
+          const points = await withPortalAuth(scope, undefined, async (portal) => {
             const [pointsResult, dailyResult, centerResult] = await Promise.all([
               fetchPoints(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
               fetchDailyStatus(portal).catch((e) => ({ ok: false, error: String(e?.message ?? e) })),
@@ -621,13 +722,20 @@ function currentAccountScope() {
  * @param {string} scope
  * @returns {Array<{userId: string, operationToken: string, operToken: string, source: string}>}
  */
-function portalAuthCandidates(scope) {
+function portalAuthCandidates(scope, accessToken) {
   const out = []
   const push = (auth) => {
     if (!auth?.operationToken) return
     // 同一份凭据不重复试（缓存与现读可能解析出同一串）
     if (out.some((item) => item.operationToken === auth.operationToken)) return
     out.push(auth)
+  }
+
+  // magpie 续期出来的 access 最新，优先用
+  const access = typeof accessToken === 'string' ? accessToken.trim() : ''
+  if (access !== '') {
+    const userId = userIdFromScope(scope) || userIdFromOwner()
+    push(portalAuthFromToken(userId, access))
   }
 
   try { push(readPortalAuth(undefined, scope || undefined)) } catch { /* 忽略，继续下一个来源 */ }
@@ -662,8 +770,8 @@ function portalMissingMessage(scope) {
  * @param {string} scope
  * @param {(auth: object) => Promise<any>} call
  */
-async function withPortalAuth(scope, call) {
-  const candidates = portalAuthCandidates(scope)
+async function withPortalAuth(scope, accessToken, call) {
+  const candidates = portalAuthCandidates(scope, accessToken)
   if (candidates.length === 0) return null
   let last = null
   for (const auth of candidates) {

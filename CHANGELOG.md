@@ -76,6 +76,26 @@
 > 注意：缓存从「装上这个版本」开始生效。**在此之前就已经被切走的账号**没有缓存，
 > 需要在桌面端重新登录它一次，才会被记录下来。
 
+### 5. 自动续期：接入 magpie 的 `auth.refresh`
+
+token 实测只有 **7 天**（续期返回 `expiresIn 604799`），原来只能在桌面端重新登录。
+现在接入 magpie 自己的 `auth.refresh` 钩子：
+
+- 账号保存为 `{type:"oauth", access, refresh, expires, scope}`（magpie 才会排续期），
+  老账号第一次读用量时由 `ensureRefreshable()` 自动升级，不用重新登录；
+- `lib/refresh.mjs` 调 `POST /superCowork/sapi/cowork/auth/token-refresh`：
+  **不走聊天签名**、body 是空字符串、只带设备头（与 `baijiu666/magpie-TeleAgent`
+  的公开实现一致）；`refreshLead` 取 24 小时；
+- 续期成功返回新 `access` + `expires`，magpie 保存后 loader / 用量 / 签到都用新的；
+  实测续期后**旧 token 仍然可用**，不会把桌面端顶掉；
+- `40112`–`40116`（含 `40115 session not found`）是**终止态**：服务端会话没了
+  （账号被切走/退出），这时返回 `undefined` 而不是标记 expired——旧 token
+  到期前仍然能用，缓存也还能顶到 7 天；
+- 其它错误抛出，让 magpie 30 秒后重试。
+
+边界：续期**绑活动会话**。当前登录的账号可以一直续下去；被切走的账号续不了
+（实测 `401 40115`），只能靠缓存撑到 7 天。
+
 ## 0.2.2 — 2026-12-04
 
 修「老会话一直 400、新会话正常」：

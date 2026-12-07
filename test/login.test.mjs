@@ -65,7 +65,7 @@ describe('登录与刷新账号状态', () => {
     signIn()
     const result = await method.authorize({ scope: cached[0].options[0].value })
     expect(result.type).toBe('success')
-    expect(result.key).toBe('v1_public_42')
+    expect(result.scope).toBe('v1_public_42')
     expect(result.metadata.scope).toBe('v1_public_42')
   })
 
@@ -74,7 +74,7 @@ describe('登录与刷新账号状态', () => {
     signIn()
     const result = await hooks.auth.methods[0].authorize({ scope: '__none__' })
     expect(result.type).toBe('success')
-    expect(result.key).toBe('v1_public_42')
+    expect(result.scope).toBe('v1_public_42')
   })
 
   it('还未登录时提示登录，不暴露占位符 token.json 错误', async () => {
@@ -153,7 +153,7 @@ describe('登录与刷新账号状态', () => {
     const result = await hooks.auth.methods[0].authorize({ scope: 'v1_public_42' })
     expect(result.type).toBe('success')
     // Magpie 的 api 登录保存 key + metadata，随后 tab 刷新通过 usage 查询积分。
-    const getAuth = async () => ({ type: 'api', key: result.key, metadata: result.metadata })
+    const getAuth = async () => ({ type: 'oauth', scope: result.scope, access: result.access, metadata: result.metadata })
     // 桌面端运行时 cookie 库被独占（Windows 错误 32）：portal 必须改用登录 JWT
     const seen = []
     globalThis.fetch = async (url, init) => {

@@ -248,6 +248,30 @@ $APP_DATA/Partitions/owner%3A<scope>/Cookies
 依据：[Electron 43.1.0 网络路径](https://github.com/electron/electron/blob/v43.1.0/shell/browser/net/network_context_service.cc)、
 [Chromium cookie 域名哈希](https://chromium.googlesource.com/chromium/src/+/main/net/extras/sqlite/sqlite_persistent_cookie_store.cc)。
 
+### 续期：`POST /cowork/auth/token-refresh`
+
+与聊天签名**无关**的一个端点（2026-12-07 实测 + 与 `baijiu666/magpie-TeleAgent`
+的公开实现对照）：
+
+| 项 | 值 |
+|---|---|
+| 路径 | `/superCowork/sapi/cowork/auth/token-refresh`（`agent.teleai.com.cn`） |
+| 方法 / body | `POST`，body 为**空字符串**（不是 `{}`） |
+| 头 | `X-Token`、`X-Timestamp`、`X-Nonce`、`X-App-Version`、`X-OS-Type`、`X-SuperAgent-Device-Id` |
+| 签名 | **不需要**两步 HMAC |
+| 返回 | `data.{accessToken, expiresIn}`，`expiresIn = 604799`（7 天） |
+
+**它绑活动会话**：只有该账号当前在桌面端登录着才有会话。账号被切走后再调会得到
+
+```
+401 {"code":40115,"message":"session not found"}
+```
+
+`40112`–`40116` 都是终止态，重试没有意义。实测续期后**旧 token 仍然可用**
+（不会把桌面端顶掉），但新旧 token 的 `exp` 都按 7 天滚动。
+
+实现：`lib/refresh.mjs`，接在 magpie 的 `auth.refresh` 钩子上（`refreshLead` 24 小时）。
+
 ### 桌面端运行时 cookie 库读不到（Windows，3.x 实测）
 
 `Partitions/owner%3A<scope>/Network/Cookies` 被桌面端以**独占**方式打开，共享位为空：

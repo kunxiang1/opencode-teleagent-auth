@@ -65,6 +65,21 @@
 新模型（`xing4.1-preview` / `qwen4-max` / `kimi-k3.1-pro-a`）尚未逐个实测图片能力，
 先按「不支持」处理。
 
+## 自动续期
+
+TeleAgent 的 token 只有 **7 天**，但有一个续期端点：
+
+```
+POST /superCowork/sapi/cowork/auth/token-refresh     （空 body，不签名，只带设备头）
+→ data.{accessToken, expiresIn=604799}
+```
+
+插件把它接进 magpie 的 `auth.refresh` 钩子（`refreshLead` = 当天前 24 小时）：
+
+- 当前登录的账号会由 magpie 自动续期，**不用管**；续期后旧 token 仍然可用，不会把桌面端顶掉；
+- 续期**绑服务端会话**：账号被切走/退出后会话就没了（`40115 session not found`），
+  这时只能靠缓存撑到 7 天；到期后需要在该账号上重新登录一次。
+
 ## 凭据缓存
 
 桌面端**只保留当前账号**的凭据：切换账号（或退出登录）时会删掉旧账号的
