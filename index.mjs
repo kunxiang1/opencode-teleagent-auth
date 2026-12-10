@@ -523,6 +523,7 @@ export default async function TeleAgentPlugin(input = {}) {
             if (installation.error) {
               throw Object.assign(new Error(installation.error), { code: installation.code })
             }
+            if (installation.fallback) say(installation.note)
 
             // 凭据每次现读：在桌面端重新登录后不用重启 magpie
             const diagnosis = readAuth(scope, auth?.access)

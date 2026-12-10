@@ -111,13 +111,13 @@ describe('登录与刷新账号状态', () => {
     expect((await method.authorize({ scope: 'v1_public_42' })).type).toBe('success')
   })
 
-  it('读不到安装版本时拒绝登录并提示安装路径', async () => {
+  it('读不到安装版本时仍可登录（客户端不是必需的）', async () => {
     signIn()
     process.env.TELEAGENT_APP_PATH = path.join(home, 'missing')
     const method = (await TeleAgentPlugin()).auth.methods[0]
     const result = await method.authorize({ scope: 'v1_public_42' })
-    expect(result.type).toBe('failed')
-    expect(result.error).toContain('TELEAGENT_APP_PATH')
+    expect(result.type).toBe('success')
+    expect(result.access).toBeTruthy()
   })
 
   it('已保存账号的模型请求重新检查版本，并使用升级后的版本与网关 key', async () => {
@@ -129,8 +129,15 @@ describe('登录与刷新账号状态', () => {
     })
     installVersion('2.7.0')
     await expect(send()).rejects.toMatchObject({ code: 'app_version_unsupported' })
+    // 客户端不在（卸载/重装）：不再拒绝，改用兜底版本继续发请求
     installVersion(undefined)
-    await expect(send()).rejects.toMatchObject({ code: 'app_version_unknown' })
+    let fallbackHeader
+    globalThis.fetch = async (_url, init) => {
+      fallbackHeader = new Headers(init.headers).get('X-App-Version')
+      return new Response('{"ok":true}')
+    }
+    expect((await send()).status).toBe(200)
+    expect(fallbackHeader).toBeTruthy()
 
     let sentHeaders
     globalThis.fetch = async (_url, init) => {
